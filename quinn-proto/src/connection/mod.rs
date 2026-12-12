@@ -572,6 +572,9 @@ impl Connection {
             if space_id == SpaceId::Data {
                 ack_eliciting |= self.can_send_1rtt(frame_space_1rtt);
             }
+            // Set when everything else in this space is held back by congestion control or
+            // pacing but ACKs are due: the next packet then carries nothing but ACK frames
+            let mut ack_only = false;
 
             pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
 
@@ -629,30 +632,50 @@ impl Connection {
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
                     if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
-                        space_idx += 1;
                         congestion_blocked = true;
-                        // We continue instead of breaking here in order to avoid
-                        // blocking loss probes queued for higher spaces.
-                        trace!("blocked by congestion control");
-                        continue;
+                        if self.spaces[space_id].pending_acks.can_send() {
+                            // Packets containing only ACK frames are not congestion controlled
+                            // (RFC 9002 section 7). Holding due ACKs until the window opens would
+                            // delay the peer's loss detection and RTT samples, and with them our
+                            // own window.
+                            ack_only = true;
+                            trace!("blocked by congestion control, sending ACKs only");
+                        } else {
+                            space_idx += 1;
+                            // We continue instead of breaking here in order to avoid
+                            // blocking loss probes queued for higher spaces.
+                            trace!("blocked by congestion control");
+                            continue;
+                        }
                     }
 
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
-                        smoothed_rtt,
-                        bytes_to_send,
-                        self.path.current_mtu(),
-                        self.path.congestion.window(),
-                        now,
-                    ) {
-                        self.timers.set(Timer::Pacing, delay);
-                        congestion_blocked = true;
-                        // Loss probes should be subject to pacing, even though
-                        // they are not congestion controlled.
-                        trace!("blocked by pacing");
-                        break;
+                    if !ack_only {
+                        if let Some(delay) = self.path.pacing.delay(
+                            smoothed_rtt,
+                            bytes_to_send,
+                            self.path.current_mtu(),
+                            self.path.congestion.window(),
+                            now,
+                        ) {
+                            self.timers.set(Timer::Pacing, delay);
+                            congestion_blocked = true;
+                            if self.spaces[space_id].pending_acks.can_send() {
+                                // ACK-only packets are not paced either (RFC 9002 section 7.7)
+                                ack_only = true;
+                                trace!("blocked by pacing, sending ACKs only");
+                            } else {
+                                // Loss probes should be subject to pacing, even though
+                                // they are not congestion controlled.
+                                trace!("blocked by pacing");
+                                break;
+                            }
+                        }
                     }
+                }
+                if ack_only {
+                    ack_eliciting = false;
                 }
 
                 // Finish current packet
@@ -898,8 +921,27 @@ impl Connection {
                 }
             }
 
-            let sent =
-                self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
+            let sent = match ack_only {
+                true => {
+                    // Only ACK frames: anything else would make the packet ack-eliciting and
+                    // subject to the limits that are holding the rest of this space back
+                    let mut sent = SentFrames::default();
+                    let space = &mut self.spaces[space_id];
+                    Self::try_populate_acks(
+                        now,
+                        self.receiving_ecn,
+                        &mut sent,
+                        space,
+                        buf,
+                        &mut self.stats,
+                        builder.max_size,
+                    );
+                    sent
+                }
+                false => {
+                    self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number)
+                }
+            };
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write

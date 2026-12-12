@@ -624,6 +624,63 @@ fn congestion() {
     pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
 }
 
+/// A sender whose congestion window is full still acknowledges what it receives: ACK-only packets
+/// are not congestion controlled (RFC 9002 section 7)
+#[test]
+fn ack_only_packet_when_congestion_blocked() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    // Fill the client's congestion window; the server never acknowledges any of it
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    for _ in 0..1000 {
+        let _ = pair.client_send(client_ch, s).write(&[42; 1024]);
+        pair.client.drive(pair.time, pair.server.addr);
+        pair.client.outbound.clear();
+        // `congestion_window` is what is left of the window
+        let conn = pair.client_conn_mut(client_ch);
+        if conn.congestion_window() <= u64::from(conn.current_mtu()) {
+            break;
+        }
+    }
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(
+        conn.congestion_window() <= u64::from(conn.current_mtu()),
+        "the congestion window should be full"
+    );
+    let in_flight = conn.bytes_in_flight();
+    // More data waits behind the full window
+    pair.client_send(client_ch, s).write(&[42; 4096]).unwrap();
+
+    // Two ack-eliciting packets from the server call for an immediate ACK
+    for _ in 0..2 {
+        pair.server_conn_mut(server_ch).ping();
+        pair.server.drive_outgoing(pair.time);
+    }
+    let packets = mem::take(&mut pair.server.outbound);
+    assert!(packets.len() >= 2);
+    for (_, buffer) in packets {
+        pair.client
+            .inbound
+            .push_back((pair.time, None, buffer.as_ref().into()));
+    }
+    let before = pair.client_conn_mut(client_ch).stats().frame_tx.acks;
+    pair.client.drive(pair.time, pair.server.addr);
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(
+        conn.stats().frame_tx.acks - before,
+        1,
+        "the due ACK went out"
+    );
+    assert_eq!(
+        conn.bytes_in_flight(),
+        in_flight,
+        "an ACK-only packet is not counted in flight"
+    );
+    assert!(!pair.client.outbound.is_empty());
+}
+
 #[test]
 fn high_latency_handshake() {
     let _guard = subscribe();
