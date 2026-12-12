@@ -631,13 +631,17 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
+                    // Packets containing only ACK frames are not congestion controlled or paced
+                    // (RFC 9002 sections 7 and 7.7). Holding due ACKs until the window opens
+                    // would delay the peer's loss detection and RTT samples, and with them our
+                    // own window. Padding counts as in flight, though, so this doesn't apply
+                    // where the packet would be padded: client Initials and `pad_to_mtu`.
+                    let acks_alone = self.spaces[space_id].pending_acks.can_send()
+                        && !pad_datagram_to_mtu
+                        && !(space_id == SpaceId::Initial && self.side.is_client());
                     if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
                         congestion_blocked = true;
-                        if self.spaces[space_id].pending_acks.can_send() {
-                            // Packets containing only ACK frames are not congestion controlled
-                            // (RFC 9002 section 7). Holding due ACKs until the window opens would
-                            // delay the peer's loss detection and RTT samples, and with them our
-                            // own window.
+                        if acks_alone {
                             ack_only = true;
                             trace!("blocked by congestion control, sending ACKs only");
                         } else {
@@ -670,8 +674,7 @@ impl Connection {
                         if let Some(delay) = delay {
                             self.timers.set(Timer::Pacing, delay);
                             congestion_blocked = true;
-                            if self.spaces[space_id].pending_acks.can_send() {
-                                // ACK-only packets are not paced either (RFC 9002 section 7.7)
+                            if acks_alone {
                                 ack_only = true;
                                 trace!("blocked by pacing, sending ACKs only");
                             } else {
@@ -976,6 +979,12 @@ impl Connection {
 
             // Keep information about the packet around until it gets finalized
             sent_frames = Some(sent);
+
+            if ack_only {
+                // Packets coalesced behind this one would skip the congestion and pacing checks
+                // that are holding this space back; they wait for a datagram of their own
+                break;
+            }
 
             // Don't increment space_idx.
             // We stay in the current space and check if there is more data to send.

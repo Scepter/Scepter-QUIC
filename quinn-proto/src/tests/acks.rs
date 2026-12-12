@@ -1,4 +1,7 @@
-//! Acknowledgement policy: receiver-side decimation
+//! Acknowledgement policy: receiver-side decimation, and ACK-only packets while congestion control
+//! or pacing holds data back
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::RttEstimator;
@@ -359,4 +362,249 @@ fn ack_decimation_slow_flow_gets_no_extra_acks() {
     let decimated = server_acks(Some(decimation_from_the_start()));
     info!(every_other, decimated, "server ACK frames");
     assert_eq!(decimated, every_other);
+}
+
+/// Congestion controller whose window and pacing rate are set from outside the connection
+#[derive(Clone)]
+struct Knobs {
+    window: Arc<AtomicU64>,
+    /// Bytes per second; 0 means pacing follows the window
+    rate: Arc<AtomicU64>,
+}
+
+impl Knobs {
+    fn new(window: u64) -> Self {
+        Self {
+            window: Arc::new(AtomicU64::new(window)),
+            rate: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn client(&self, mut config: ClientConfig) -> ClientConfig {
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(self.clone()));
+        config.transport = Arc::new(transport);
+        config
+    }
+}
+
+impl Controller for Knobs {
+    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+
+    fn on_mtu_update(&mut self, _: u16) {}
+
+    fn window(&self) -> u64 {
+        self.window.load(Ordering::Relaxed)
+    }
+
+    fn pacing_rate_bytes_per_second(&self) -> Option<u64> {
+        match self.rate.load(Ordering::Relaxed) {
+            0 => None,
+            rate => Some(rate),
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+impl ControllerFactory for Knobs {
+    fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn Controller> {
+        Box::new((*self).clone())
+    }
+}
+
+/// Lets the server send two pings in separate packets, which makes an ACK due at the client, and
+/// delivers them
+fn two_pings_to_client(pair: &mut Pair, server_ch: ConnectionHandle) {
+    for _ in 0..2 {
+        pair.server_conn_mut(server_ch).ping();
+        pair.server.drive_outgoing(pair.time);
+    }
+    let packets = mem::take(&mut pair.server.outbound);
+    assert!(packets.len() >= 2);
+    for (_, buffer) in packets {
+        pair.client
+            .inbound
+            .push_back((pair.time, None, buffer.as_ref().into()));
+    }
+}
+
+/// Fills the client's congestion window with data the server never sees, and queues more
+fn fill_client_window(pair: &mut Pair, client_ch: ConnectionHandle) -> StreamId {
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    for _ in 0..1000 {
+        let _ = pair.client_send(client_ch, s).write(&[42; 1024]);
+        pair.client.drive(pair.time, pair.server.addr);
+        pair.client.outbound.clear();
+        // `congestion_window` is what is left of the window
+        let conn = pair.client_conn_mut(client_ch);
+        if conn.congestion_window() <= u64::from(conn.current_mtu()) {
+            break;
+        }
+    }
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(
+        conn.congestion_window() <= u64::from(conn.current_mtu()),
+        "the congestion window should be full"
+    );
+    // More data waits behind the full window
+    pair.client_send(client_ch, s).write(&[42; 4096]).unwrap();
+    s
+}
+
+/// Due ACKs go out while the congestion window holds data back, in a packet of their own that
+/// doesn't count in flight (RFC 9002 section 7)
+#[test]
+fn ack_only_packet_when_congestion_blocked() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    fill_client_window(&mut pair, client_ch);
+    let in_flight = pair.client_conn_mut(client_ch).bytes_in_flight();
+
+    two_pings_to_client(&mut pair, server_ch);
+    let before = pair.client_conn_mut(client_ch).stats().frame_tx.acks;
+    pair.client.drive(pair.time, pair.server.addr);
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(
+        conn.stats().frame_tx.acks - before,
+        1,
+        "the due ACK went out"
+    );
+    assert_eq!(
+        conn.bytes_in_flight(),
+        in_flight,
+        "an ACK-only packet is not counted in flight"
+    );
+    assert!(!pair.client.outbound.is_empty());
+}
+
+/// The same while pacing holds data back: the ACK-only packet neither counts in flight nor
+/// pushes back the time at which paced data may leave (RFC 9002 section 7.7)
+#[test]
+fn ack_only_packet_when_pacing_blocked() {
+    let _guard = subscribe();
+    let knobs = Knobs::new(u64::MAX >> 2);
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect_with(knobs.client(client_config()));
+
+    // Pace the client at 1 MB/s from now on, and give it more data than one burst
+    knobs.rate.store(1_000_000, Ordering::Relaxed);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 64 * 1024])
+        .unwrap();
+    pair.client.drive(pair.time, pair.server.addr);
+    // The server never sees this data
+    pair.client.outbound.clear();
+    let conn = pair.client_conn_mut(client_ch);
+    let in_flight = conn.bytes_in_flight();
+    let stream_frames = conn.stats().frame_tx.stream;
+    let wakeup = conn.poll_timeout().expect("a pacing timer");
+    assert!(in_flight > 0);
+    assert!(
+        wakeup > pair.time,
+        "the client should be held back by pacing"
+    );
+
+    two_pings_to_client(&mut pair, server_ch);
+    let before = pair.client_conn_mut(client_ch).stats().frame_tx.acks;
+    pair.client.drive(pair.time, pair.server.addr);
+    let datagrams = pair.client.outbound.len();
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(datagrams, 1, "exactly one ACK-only datagram");
+    assert_eq!(
+        conn.stats().frame_tx.acks - before,
+        1,
+        "the due ACK went out"
+    );
+    assert_eq!(conn.stats().frame_tx.stream, stream_frames, "no paced data");
+    assert_eq!(conn.bytes_in_flight(), in_flight, "not counted in flight");
+    assert_eq!(conn.poll_timeout(), Some(wakeup), "the pacing wakeup moved");
+}
+
+/// With `pad_to_mtu` an ACK-only packet would be padded, and padding counts in flight: due ACKs
+/// then wait for the window like everything else
+#[test]
+fn padded_ack_waits_for_the_congestion_window() {
+    let _guard = subscribe();
+    let mut client = client_config();
+    let mut transport = TransportConfig::default();
+    transport.pad_to_mtu(true);
+    client.transport = Arc::new(transport);
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect_with(client);
+    fill_client_window(&mut pair, client_ch);
+    let in_flight = pair.client_conn_mut(client_ch).bytes_in_flight();
+
+    for _ in 0..3 {
+        two_pings_to_client(&mut pair, server_ch);
+        pair.client.drive(pair.time, pair.server.addr);
+    }
+    assert_eq!(
+        pair.client_conn_mut(client_ch).bytes_in_flight(),
+        in_flight,
+        "a padded packet was sent beyond the congestion window"
+    );
+}
+
+/// A certificate big enough that the server's first flight is cut short by the anti-amplification
+/// limit
+fn big_cert() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let names = iter::once("localhost".to_owned())
+        .chain((0..1000).map(|x| format!("foo_{x}")))
+        .collect::<Vec<_>>();
+    let cert = rcgen::generate_simple_self_signed(names).unwrap();
+    (
+        cert.cert.into(),
+        PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
+    )
+}
+
+/// While the client's congestion window is closed and no loss probe is due, an ACK-only Handshake
+/// packet may go out, but the blocked Handshake CRYPTO frame (the client's Finished) must not ride
+/// along in a packet coalesced behind it
+#[test]
+fn blocked_handshake_data_does_not_coalesce_behind_ack_only() {
+    let _guard = subscribe();
+    let (cert, key) = big_cert();
+    let knobs = Knobs::new(u64::MAX >> 2);
+    let client = knobs.client(client_config_with_certs(vec![cert.clone()]));
+    let mut pair = Pair::new(Default::default(), server_config_with_cert(cert, key));
+
+    let client_ch = pair.begin_connect(client);
+    // ClientHello
+    pair.drive_client();
+    // The server's first flight, cut short by the anti-amplification limit
+    pair.drive_server();
+    // The client acknowledges it; it can't send Finished yet
+    pair.drive_client();
+
+    // Close the client's window. Time doesn't advance, so no loss probe becomes due.
+    knobs.window.store(1, Ordering::Relaxed);
+    let crypto_before = pair.client_conn_mut(client_ch).stats().frame_tx.crypto;
+    let acks_before = pair.client_conn_mut(client_ch).stats().frame_tx.acks;
+    for _ in 0..50 {
+        pair.drive_server();
+        pair.drive_client();
+    }
+    let stats = pair.client_conn_mut(client_ch).stats();
+    assert!(
+        stats.frame_tx.acks > acks_before,
+        "the client kept acknowledging the server's flight"
+    );
+    assert_eq!(
+        stats.frame_tx.crypto, crypto_before,
+        "CRYPTO was sent although the congestion window is closed"
+    );
 }
