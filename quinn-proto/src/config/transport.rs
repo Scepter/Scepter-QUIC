@@ -41,6 +41,7 @@ pub struct TransportConfig {
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
+    pub(crate) ack_decimation: Option<AckDecimationConfig>,
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -250,6 +251,24 @@ impl TransportConfig {
         self
     }
 
+    /// Acknowledge less often than every other ack-eliciting packet when receiving in bulk
+    ///
+    /// RFC 9000 section 13.2.2 recommends acknowledging every second ack-eliciting packet, but
+    /// allows receivers to send fewer ACKs. When the peer does not use the acknowledgement frequency
+    /// extension, a receiver that is limited by per-packet costs (every ACK is a packet of its own
+    /// and usually a system call) can still cut those costs by acknowledging less often, as
+    /// described by [`AckDecimationConfig`].
+    ///
+    /// Decimation never delays acknowledgements beyond the `max_ack_delay` advertised to the peer,
+    /// so the peer's loss detection and RTT estimates remain valid. If the peer sends an
+    /// ACK_FREQUENCY frame, its parameters take precedence.
+    ///
+    /// Defaults to `None`, which acknowledges every other ack-eliciting packet.
+    pub fn ack_decimation(&mut self, value: Option<AckDecimationConfig>) -> &mut Self {
+        self.ack_decimation = value;
+        self
+    }
+
     /// Number of consecutive PTOs after which network is considered to be experiencing persistent congestion.
     pub fn persistent_congestion_threshold(&mut self, value: u32) -> &mut Self {
         self.persistent_congestion_threshold = value;
@@ -387,6 +406,7 @@ impl Default for TransportConfig {
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
             ack_frequency_config: None,
+            ack_decimation: None,
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
@@ -424,6 +444,7 @@ impl fmt::Debug for TransportConfig {
             mtu_discovery_config,
             pad_to_mtu,
             ack_frequency_config,
+            ack_decimation,
             persistent_congestion_threshold,
             keep_alive_interval,
             crypto_buffer_size,
@@ -453,6 +474,7 @@ impl fmt::Debug for TransportConfig {
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)
+            .field("ack_decimation", ack_decimation)
             .field(
                 "persistent_congestion_threshold",
                 persistent_congestion_threshold,
@@ -546,6 +568,48 @@ impl Default for AckFrequencyConfig {
             ack_eliciting_threshold: VarInt(1),
             max_ack_delay: None,
             reordering_threshold: VarInt(2),
+        }
+    }
+}
+
+/// Parameters for acknowledging fewer packets than every other one
+/// (see [`TransportConfig::ack_decimation`])
+///
+/// Once `startup_packets` ack-eliciting packets have been received in the application data space,
+/// an ACK is sent after every `ack_eliciting_threshold + 1` ack-eliciting packets, or when a
+/// shorter delay timer expires: a quarter of the smoothed RTT, bounded by the local
+/// `max_ack_delay` and the timer granularity. Packets that arrive out of order and ECN-CE marked
+/// packets are still acknowledged immediately, so the peer's loss detection is not slowed down.
+#[derive(Clone, Debug)]
+pub struct AckDecimationConfig {
+    pub(crate) ack_eliciting_threshold: u64,
+    pub(crate) startup_packets: u64,
+}
+
+impl AckDecimationConfig {
+    /// Number of ack-eliciting packets that may be received without immediately sending an ACK
+    ///
+    /// Defaults to 9, which acknowledges every tenth ack-eliciting packet.
+    pub fn ack_eliciting_threshold(&mut self, value: u64) -> &mut Self {
+        self.ack_eliciting_threshold = value;
+        self
+    }
+
+    /// Number of ack-eliciting packets to acknowledge as usual (every other one) before
+    /// decimating
+    ///
+    /// Keeps the peer's ACK clock during its slow start. Defaults to 100.
+    pub fn startup_packets(&mut self, value: u64) -> &mut Self {
+        self.startup_packets = value;
+        self
+    }
+}
+
+impl Default for AckDecimationConfig {
+    fn default() -> Self {
+        Self {
+            ack_eliciting_threshold: 9,
+            startup_packets: 100,
         }
     }
 }

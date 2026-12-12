@@ -3994,6 +3994,147 @@ fn ack_frequency_ack_sent_after_max_ack_delay() {
     );
 }
 
+/// Sends `TOTAL` bytes from the client to the server, delivering the client's packets to the
+/// server one at a time so that the server gets a chance to acknowledge after every packet, and
+/// returns how many ACK frames the server sent meanwhile
+fn bulk_transfer_server_acks(decimation: Option<AckDecimationConfig>) -> u64 {
+    const TOTAL: usize = 1 << 20;
+    let mut transport = TransportConfig::default();
+    transport.ack_decimation(decimation);
+    let mut pair = Pair::new(
+        Default::default(),
+        ServerConfig {
+            transport: Arc::new(transport),
+            ..server_config()
+        },
+    );
+    let (client_ch, server_ch) = pair.connect();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+    let data = vec![0xAB; 16 * 1024];
+    let (mut sent, mut received) = (0, 0);
+    while received < TOTAL {
+        while sent < TOTAL {
+            match pair
+                .client_send(client_ch, s)
+                .write(&data[..data.len().min(TOTAL - sent)])
+            {
+                Ok(n) => sent += n,
+                Err(WriteError::Blocked) => break,
+                Err(e) => panic!("write failed: {e:?}"),
+            }
+        }
+        pair.drive_client();
+        let queued = pair.server.inbound.drain(..).collect::<Vec<_>>();
+        if queued.is_empty() {
+            // Waiting for an ACK or flow control credit: let the timers run
+            pair.drive();
+        }
+        for packet in queued {
+            pair.server.inbound.push_back(packet);
+            pair.drive_server();
+        }
+        pair.drive_client();
+        let mut recv = pair.server_recv(server_ch, s);
+        let mut chunks = recv.read(true).unwrap();
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            assert!(chunk.bytes.iter().all(|&b| b == 0xAB));
+            received += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+    }
+    assert_eq!(received, TOTAL);
+    pair.server_conn_mut(server_ch).stats().frame_tx.acks - before
+}
+
+/// With decimation the receiver acknowledges every tenth packet instead of every other one, and
+/// the transfer still completes
+#[test]
+fn ack_decimation_sends_fewer_acks() {
+    let _guard = subscribe();
+    let every_other = bulk_transfer_server_acks(None);
+    let decimated = bulk_transfer_server_acks(Some(AckDecimationConfig::default()));
+    info!(every_other, decimated, "server ACK frames");
+    assert!(
+        decimated * 3 < every_other,
+        "decimated {decimated} vs every other {every_other}"
+    );
+}
+
+/// A slow flow gets no more ACKs with decimation than without: a lone packet waits for the full
+/// `max_ack_delay`, and a second one is acknowledged as soon as the shorter delay has passed
+#[test]
+fn ack_decimation_slow_flow_gets_no_extra_acks() {
+    let _guard = subscribe();
+    let server_acks = |decimation: Option<AckDecimationConfig>| {
+        let mut transport = TransportConfig::default();
+        transport.ack_decimation(decimation);
+        let mut pair = Pair::new(
+            Default::default(),
+            ServerConfig {
+                transport: Arc::new(transport),
+                ..server_config()
+            },
+        );
+        // Skipped packet numbers would look like gaps and get an ACK of their own
+        let (client_ch, server_ch) = pair.connect_with(client_config_with_deterministic_pns());
+        let before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+        for _ in 0..20 {
+            pair.client_conn_mut(client_ch).ping();
+            pair.drive_client();
+            pair.time += Duration::from_millis(10);
+            pair.drive_server();
+            pair.drive_client();
+        }
+        pair.drive();
+        pair.server_conn_mut(server_ch).stats().frame_tx.acks - before
+    };
+    let mut decimation = AckDecimationConfig::default();
+    decimation.startup_packets(0);
+    let every_other = server_acks(None);
+    let decimated = server_acks(Some(decimation));
+    info!(every_other, decimated, "server ACK frames");
+    assert!(
+        decimated <= every_other,
+        "decimated {decimated} vs every other {every_other}"
+    );
+}
+
+/// Packets that arrive out of order are acknowledged immediately even while decimating, so the
+/// sender detects losses as quickly as without decimation
+#[test]
+fn ack_decimation_acks_reordering_immediately() {
+    let _guard = subscribe();
+    let mut decimation = AckDecimationConfig::default();
+    decimation.startup_packets(0);
+    let mut transport = TransportConfig::default();
+    transport.ack_decimation(Some(decimation));
+    let mut pair = Pair::new(
+        Default::default(),
+        ServerConfig {
+            transport: Arc::new(transport),
+            ..server_config()
+        },
+    );
+    let (client_ch, server_ch) = pair.connect();
+    // Three pings in three packets; the network delivers the third one first
+    for _ in 0..3 {
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+    }
+    let mut queued = mem::take(&mut pair.server.inbound);
+    assert_eq!(queued.len(), 3);
+    let last = queued.pop_back().unwrap();
+    pair.server.inbound.push_back(last);
+    let before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).stats().frame_tx.acks - before,
+        1,
+        "a gap must be reported at once"
+    );
+}
+
 #[test]
 fn ack_frequency_ack_sent_after_packets_above_threshold() {
     let _guard = subscribe();

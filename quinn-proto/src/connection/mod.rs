@@ -90,6 +90,12 @@ mod timer;
 use crate::congestion::Controller;
 use timer::{Timer, TimerTable};
 
+/// Upper bound for how long decimated acknowledgements may be held back (see
+/// `Connection::decimated_ack_delay`)
+///
+/// On long paths a quarter of the RTT would let a moderately fast flow go long without feedback.
+const MAX_DECIMATED_ACK_DELAY: Duration = Duration::from_millis(5);
+
 /// Protocol state and logic for a single QUIC connection
 ///
 /// Objects of this type receive [`ConnectionEvent`]s and emit [`EndpointEvent`]s and application
@@ -314,7 +320,16 @@ impl Connection {
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
             spin: false,
-            spaces: [initial_space, PacketSpace::new(now), PacketSpace::new(now)],
+            spaces: [initial_space, PacketSpace::new(now), {
+                let mut data = PacketSpace::new(now);
+                if let Some(decimation) = &config.ack_decimation {
+                    data.pending_acks.set_decimation(
+                        decimation.ack_eliciting_threshold,
+                        decimation.startup_packets,
+                    );
+                }
+                data
+            }],
             highest_space: SpaceId::Initial,
             prev_crypto: None,
             next_crypto: None,
@@ -1091,6 +1106,18 @@ impl Connection {
             can_send.other |= self.can_send_1rtt(frame_space_1rtt);
         }
         can_send
+    }
+
+    /// How long two or more packets may wait for an ACK while decimating acknowledgements
+    ///
+    /// A quarter of the smoothed RTT, at least the timer granularity, and at most
+    /// [`MAX_DECIMATED_ACK_DELAY`] and the `max_ack_delay` we advertised: acknowledging fewer
+    /// packets must not also delay the peer's loss detection much.
+    fn decimated_ack_delay(&self) -> Duration {
+        (self.path.rtt.get() / 4)
+            .max(TIMER_GRANULARITY)
+            .min(MAX_DECIMATED_ACK_DELAY)
+            .min(self.ack_frequency.max_ack_delay)
     }
 
     /// The delay to wait after sending an ACK before bundling the next one.
@@ -3048,14 +3075,30 @@ impl Connection {
             }
         }
 
+        let decimated_delay = self.decimated_ack_delay();
+        let max_ack_delay = self.ack_frequency.max_ack_delay;
         let space = &mut self.spaces[SpaceId::Data];
-        if space
+        let arm = space
             .pending_acks
-            .packet_received(now, number, ack_eliciting, &space.dedup)
-        {
-            self.timers
-                .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
+            .packet_received(now, number, ack_eliciting, &space.dedup);
+        if arm {
             self.next_bundled_ack_time = Some(now);
+        }
+        if ack_eliciting && space.pending_acks.decimating() && !space.pending_acks.can_send() {
+            // The deadline moves earlier once a second packet arrives (see
+            // `PendingAcks::decimated_ack_deadline`), so it is set again for every packet
+            if let Some(deadline) = space
+                .pending_acks
+                .decimated_ack_deadline(decimated_delay, max_ack_delay)
+            {
+                if deadline <= now {
+                    space.pending_acks.set_immediate_ack_required();
+                } else {
+                    self.timers.set(Timer::MaxAckDelay, deadline);
+                }
+            }
+        } else if arm {
+            self.timers.set(Timer::MaxAckDelay, now + max_ack_delay);
         }
 
         // Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets

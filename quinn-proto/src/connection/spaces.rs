@@ -640,6 +640,22 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
+    /// Locally chosen acknowledgement decimation (see [`crate::AckDecimationConfig`])
+    ///
+    /// Only used while the peer has not asked for a specific acknowledgement frequency.
+    decimation: Option<Decimation>,
+    /// Number of ack-eliciting packets received in this space so far
+    ack_eliciting_received: u64,
+    /// Whether the peer has sent an ACK_FREQUENCY frame, whose parameters then take precedence
+    /// over local decimation
+    peer_requested_frequency: bool,
+}
+
+/// Acknowledge every `threshold + 1` ack-eliciting packets once `startup` of them have arrived
+#[derive(Debug, Clone, Copy)]
+struct Decimation {
+    threshold: u64,
+    startup: u64,
 }
 
 impl PendingAcks {
@@ -655,12 +671,62 @@ impl PendingAcks {
             largest_packet: None,
             largest_ack_eliciting_packet: None,
             largest_acked: None,
+            decimation: None,
+            ack_eliciting_received: 0,
+            peer_requested_frequency: false,
         }
     }
 
     pub(super) fn set_ack_frequency_params(&mut self, frame: &frame::AckFrequency) {
         self.ack_eliciting_threshold = frame.ack_eliciting_threshold.into_inner();
         self.reordering_threshold = frame.reordering_threshold.into_inner();
+        self.peer_requested_frequency = true;
+    }
+
+    /// Acknowledge every `threshold + 1` ack-eliciting packets instead of every other one, once
+    /// `startup` ack-eliciting packets have been received
+    ///
+    /// The first packets are still acknowledged every other packet, so that a sender in slow start
+    /// keeps its ACK clock. Out-of-order packets and ECN-CE marks still trigger an immediate ACK.
+    pub(super) fn set_decimation(&mut self, threshold: u64, startup: u64) {
+        self.decimation = Some(Decimation { threshold, startup });
+    }
+
+    /// Whether local decimation currently decides when to acknowledge
+    ///
+    /// While it does, the delayed-ACK timer should be shorter than `max_ack_delay` (see
+    /// `Connection::decimated_ack_delay`): fewer ACKs must not also mean later ACKs.
+    pub(super) fn decimating(&self) -> bool {
+        !self.peer_requested_frequency
+            && self
+                .decimation
+                .is_some_and(|d| self.ack_eliciting_received >= d.startup)
+    }
+
+    /// While decimating, when to acknowledge if no further packets arrive
+    ///
+    /// Two or more unacknowledged ack-eliciting packets are acknowledged `delay` after the first
+    /// of them; a lone packet only after `max_ack_delay`, as without decimation. So a slow flow
+    /// never gets more ACKs than it would without decimation, and a fast one gets an ACK every
+    /// `threshold + 1` packets.
+    pub(super) fn decimated_ack_deadline(
+        &self,
+        delay: Duration,
+        max_ack_delay: Duration,
+    ) -> Option<Instant> {
+        let first = self.earliest_ack_eliciting_since_last_ack_sent?;
+        let wait = match self.ack_eliciting_since_last_ack_sent >= 2 {
+            true => delay,
+            false => max_ack_delay,
+        };
+        Some(first + wait)
+    }
+
+    fn effective_ack_eliciting_threshold(&self) -> u64 {
+        match self.decimation {
+            Some(d) if self.decimating() => d.threshold,
+            _ => self.ack_eliciting_threshold,
+        }
     }
 
     pub(super) fn set_immediate_ack_required(&mut self) {
@@ -716,9 +782,10 @@ impl PendingAcks {
             .or(Some(packet_number));
 
         // Handle ack_eliciting_threshold
+        self.ack_eliciting_received += 1;
         self.ack_eliciting_since_last_ack_sent += 1;
         self.immediate_ack_required |=
-            self.ack_eliciting_since_last_ack_sent > self.ack_eliciting_threshold;
+            self.ack_eliciting_since_last_ack_sent > self.effective_ack_eliciting_threshold();
 
         // Handle out-of-order packets
         self.immediate_ack_required |=
