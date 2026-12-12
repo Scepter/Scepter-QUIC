@@ -144,10 +144,9 @@ impl Pacer {
             self.last_mtu = mtu;
         }
 
-        if self.tokens >= bytes_to_send {
-            return None;
-        }
-
+        // Refill on every call, even when the bucket already has enough: otherwise tokens left over
+        // when the sender went idle would stack on top of a full refill for the idle time, and the
+        // first burst afterwards could reach twice the capacity
         let elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
             warn!("received a timestamp early than a previous recorded time, ignoring");
             Default::default()
@@ -265,6 +264,67 @@ mod tests {
         let achieved = sent as f64 / elapsed;
         assert!(
             (achieved - rate as f64).abs() < rate as f64 * 0.01,
+            "{achieved} B/s instead of {rate}"
+        );
+    }
+
+    #[test]
+    fn rate_mode_burst_after_idle_is_one_bucket() {
+        // 12.5 MB/s with 1200 byte packets: a bucket of 25 000 bytes
+        let (rate, mtu) = (12_500_000, 1200);
+        let start = Instant::now();
+        let burst = |pacer: &mut Pacer, now: Instant| {
+            let mut sent = 0;
+            while pacer
+                .delay_at_rate(rate, u64::from(mtu), mtu, now)
+                .is_none()
+            {
+                pacer.on_transmit(mtu);
+                sent += u64::from(mtu);
+            }
+            sent
+        };
+
+        // One packet, then the sender goes idle with most of the bucket left
+        let mut pacer = Pacer::new(Duration::from_millis(50), 2_000_000, mtu, start);
+        assert_eq!(pacer.delay_at_rate(rate, 1200, mtu, start), None);
+        pacer.on_transmit(mtu);
+        let sent = burst(&mut pacer, start + Duration::from_secs(1));
+        assert!(sent <= pacer.capacity, "{sent} bytes at once after idling");
+
+        // Switching from window-based pacing, whose bucket is full, doesn't add a refill on top
+        let mut pacer = Pacer::new(Duration::from_millis(50), 2_000_000, mtu, start);
+        let sent = burst(&mut pacer, start + Duration::from_millis(300));
+        assert!(
+            sent <= pacer.capacity,
+            "{sent} bytes at once after switching"
+        );
+    }
+
+    #[test]
+    fn rate_mode_keeps_time_between_frequent_calls() {
+        // 1 kB/s with 1200 byte packets, asked every 1.5 ms as a connection that keeps waking up
+        // for received packets would be: every call earns a byte and a half, and the half must
+        // carry over to the next call or a third of the rate is lost
+        let (rate, mtu) = (1_000, 1200);
+        let start = Instant::now();
+        let mut pacer = Pacer::new(Duration::from_millis(50), 2_000_000, mtu, start);
+        // Empty the initial bucket, so that what follows measures the refill
+        while pacer.delay_at_rate(rate, 1200, mtu, start).is_none() {
+            pacer.on_transmit(mtu);
+        }
+        let mut now = start;
+        let mut sent = 0u64;
+        while now < start + Duration::from_secs(120) {
+            now += Duration::from_micros(1500);
+            if pacer.delay_at_rate(rate, 1200, mtu, now).is_none() {
+                pacer.on_transmit(mtu);
+                sent += 1200;
+            }
+        }
+        let achieved = sent as f64 / (now - start).as_secs_f64();
+        assert!(
+            (achieved - rate as f64).abs() < rate as f64 * 0.02,
             "{achieved} B/s instead of {rate}"
         );
     }
