@@ -65,6 +65,16 @@ pub trait Controller: Send + Sync {
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 
+    /// The rate at which packets should be paced out, in bytes per second
+    ///
+    /// By default (`None`) packets are paced at about the congestion window per smoothed RTT. A
+    /// controller that decides its sending rate directly rather than through the window returns
+    /// that rate here; the window then only bounds the data in flight. Note that
+    /// [`ControllerMetrics::pacing_rate`] is in bits per second.
+    fn pacing_rate_bytes_per_second(&self) -> Option<u64> {
+        None
+    }
+
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {
         ControllerMetrics {

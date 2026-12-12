@@ -18,6 +18,9 @@ pub(super) struct Pacer {
     last_mtu: u16,
     tokens: u64,
     prev: Instant,
+    /// The rate (bytes per second) set by the congestion controller, if it chose one (see
+    /// [`Pacer::delay_at_rate`]); `None` while pacing follows the congestion window
+    rate: Option<u64>,
 }
 
 impl Pacer {
@@ -30,6 +33,7 @@ impl Pacer {
             last_mtu: mtu,
             tokens: capacity,
             prev: now,
+            rate: None,
         }
     }
 
@@ -58,7 +62,8 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
-        if window != self.last_window || mtu != self.last_mtu {
+        if window != self.last_window || mtu != self.last_mtu || self.rate.is_some() {
+            self.rate = None;
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
 
             // Clamp the tokens
@@ -113,6 +118,78 @@ impl Pacer {
     }
 }
 
+impl Pacer {
+    /// Return how long we need to wait before sending `bytes_to_send` at `rate` bytes per second
+    ///
+    /// Used instead of [`Pacer::delay`] when the congestion controller decides the sending rate
+    /// itself (see `Controller::pacing_rate_bytes_per_second`). The bucket holds a burst of
+    /// [`BURST_INTERVAL_NANOS`] worth of the rate, bounded like the window-based burst, and refills
+    /// at exactly `rate`: unlike the window-based refill there is no extra headroom, because the
+    /// rate already is the target. Fractions of a byte earned between calls are kept, so frequent
+    /// calls at a low rate don't lose time.
+    pub(super) fn delay_at_rate(
+        &mut self,
+        rate: u64,
+        bytes_to_send: u64,
+        mtu: u16,
+        now: Instant,
+    ) -> Option<Instant> {
+        if rate == 0 {
+            return None;
+        }
+        if self.rate != Some(rate) || mtu != self.last_mtu {
+            self.capacity = rate_capacity(rate, mtu);
+            self.tokens = self.capacity.min(self.tokens);
+            self.rate = Some(rate);
+            self.last_mtu = mtu;
+        }
+
+        if self.tokens >= bytes_to_send {
+            return None;
+        }
+
+        let elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
+            warn!("received a timestamp early than a previous recorded time, ignoring");
+            Default::default()
+        });
+        let earned = rate as u128 * elapsed.as_nanos() / NANOS_PER_SECOND;
+        if earned > 0 {
+            self.tokens = self
+                .tokens
+                .saturating_add(earned.min(u64::MAX as u128) as u64)
+                .min(self.capacity);
+            if self.tokens == self.capacity {
+                // A full bucket doesn't bank more time
+                self.prev = now;
+            } else {
+                // Only the time the earned bytes took is used up; the rest carries over
+                let used = earned * NANOS_PER_SECOND / rate as u128;
+                self.prev += Duration::from_nanos(used.min(u64::MAX as u128) as u64);
+            }
+        }
+
+        if self.tokens >= bytes_to_send {
+            return None;
+        }
+
+        // Wait only for what this packet lacks. Waiting for a whole burst, as the window-based
+        // pacer does, would lose time on every late timer once the bucket is full: that pacer
+        // makes up for it by refilling 25% faster than the window, but here the rate is the
+        // target itself. Timer granularity batches the wake-ups anyway.
+        let missing = bytes_to_send - self.tokens;
+        let wait = (missing as u128 * NANOS_PER_SECOND).div_ceil(rate as u128);
+        Some(self.prev + Duration::from_nanos(wait.min(u64::MAX as u128) as u64))
+    }
+}
+
+/// Calculates a pacer capacity for a fixed `rate` in bytes per second
+fn rate_capacity(rate: u64, mtu: u16) -> u64 {
+    let capacity = (rate as u128 * BURST_INTERVAL_NANOS / NANOS_PER_SECOND) as u64;
+    capacity.clamp(MIN_BURST_SIZE * mtu as u64, MAX_BURST_SIZE * mtu as u64)
+}
+
+const NANOS_PER_SECOND: u128 = 1_000_000_000;
+
 /// Calculates a pacer capacity for a certain window and RTT
 ///
 /// The goal is to emit a burst (of size `capacity`) in timer intervals
@@ -153,6 +230,63 @@ const MAX_BURST_SIZE: u64 = 256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paces_at_controller_rate() {
+        // 1 MB/s with 1000 byte packets: a burst is 2 ms of the rate, but at least 10 packets
+        let rate = 1_000_000;
+        let mtu = 1000;
+        let start = Instant::now();
+        let mut pacer = Pacer::new(Duration::from_millis(50), 2_000_000, mtu, start);
+        assert_eq!(pacer.delay_at_rate(rate, 1000, mtu, start), None);
+        assert_eq!(pacer.capacity, MIN_BURST_SIZE * mtu as u64);
+        while pacer.delay_at_rate(rate, 1000, mtu, start).is_none() {
+            pacer.on_transmit(mtu);
+        }
+        // Empty: the next packet of 1000 bytes takes 1 ms at 1 MB/s
+        let next = pacer.delay_at_rate(rate, 1000, mtu, start).unwrap();
+        assert_eq!(next, start + Duration::from_millis(1));
+
+        // Over a long run the average is the rate, even though every timer fires late
+        let mut now = start;
+        let mut sent = 0u64;
+        let end = start + Duration::from_secs(2);
+        while now < end {
+            match pacer.delay_at_rate(rate, 1000, mtu, now) {
+                None => {
+                    pacer.on_transmit(mtu);
+                    sent += 1000;
+                }
+                // Wake up late, as timers with a millisecond granularity do
+                Some(at) => now = at.max(now) + Duration::from_micros(730),
+            }
+        }
+        let elapsed = (now - start).as_secs_f64();
+        let achieved = sent as f64 / elapsed;
+        assert!(
+            (achieved - rate as f64).abs() < rate as f64 * 0.01,
+            "{achieved} B/s instead of {rate}"
+        );
+    }
+
+    #[test]
+    fn rate_change_resizes_the_burst() {
+        let mtu = 1200;
+        let now = Instant::now();
+        let mut pacer = Pacer::new(Duration::from_millis(50), 2_000_000, mtu, now);
+        pacer.delay_at_rate(100_000_000, 1200, mtu, now);
+        // 2 ms at 100 MB/s
+        assert_eq!(pacer.capacity, 200_000);
+        pacer.delay_at_rate(10_000_000, 1200, mtu, now);
+        assert_eq!(pacer.capacity, 20_000);
+        assert!(pacer.tokens <= pacer.capacity);
+        // Back to window-based pacing
+        pacer.delay(Duration::from_millis(50), 1200, mtu, 2_000_000, now);
+        assert_eq!(
+            pacer.capacity,
+            optimal_capacity(Duration::from_millis(50), 2_000_000, mtu)
+        );
+    }
 
     #[test]
     fn does_not_panic_on_bad_instant() {

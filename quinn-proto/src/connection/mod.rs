@@ -652,13 +652,22 @@ impl Connection {
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
                     if !ack_only {
-                        if let Some(delay) = self.path.pacing.delay(
-                            smoothed_rtt,
-                            bytes_to_send,
-                            self.path.current_mtu(),
-                            self.path.congestion.window(),
-                            now,
-                        ) {
+                        let mtu = self.path.current_mtu();
+                        let delay = match self.path.congestion.pacing_rate_bytes_per_second() {
+                            Some(rate) => {
+                                self.path
+                                    .pacing
+                                    .delay_at_rate(rate, bytes_to_send, mtu, now)
+                            }
+                            None => self.path.pacing.delay(
+                                smoothed_rtt,
+                                bytes_to_send,
+                                mtu,
+                                self.path.congestion.window(),
+                                now,
+                            ),
+                        };
+                        if let Some(delay) = delay {
                             self.timers.set(Timer::Pacing, delay);
                             congestion_blocked = true;
                             if self.spaces[space_id].pending_acks.can_send() {
