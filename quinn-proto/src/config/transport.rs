@@ -576,10 +576,15 @@ impl Default for AckFrequencyConfig {
 /// (see [`TransportConfig::ack_decimation`])
 ///
 /// Once `startup_packets` ack-eliciting packets have been received in the application data space,
-/// an ACK is sent after every `ack_eliciting_threshold + 1` ack-eliciting packets, or when a
-/// shorter delay timer expires: a quarter of the smoothed RTT, bounded by the local
-/// `max_ack_delay` and the timer granularity. Packets that arrive out of order and ECN-CE marked
-/// packets are still acknowledged immediately, so the peer's loss detection is not slowed down.
+/// and while at least `2 * (ack_eliciting_threshold + 1)` of them arrive per smoothed RTT, an ACK
+/// is sent after every `ack_eliciting_threshold + 1` ack-eliciting packets. Two or more packets
+/// waiting for it are acknowledged at the latest a quarter of the smoothed RTT after the first
+/// (at least the timer granularity, at most 5 ms and the local `max_ack_delay`); a lone packet
+/// waits for `max_ack_delay`, as without decimation. Slower flows are acknowledged as usual: they
+/// gain little from fewer ACKs, and a sender whose congestion window is about twice the
+/// bandwidth-delay product could stall waiting for delayed ones. Packets that arrive out of order
+/// and ECN-CE marked packets are still acknowledged immediately, so the peer's loss detection is
+/// not slowed down.
 #[derive(Clone, Debug)]
 pub struct AckDecimationConfig {
     pub(crate) ack_eliciting_threshold: u64,

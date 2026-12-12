@@ -649,6 +649,21 @@ pub(super) struct PendingAcks {
     /// Whether the peer has sent an ACK_FREQUENCY frame, whose parameters then take precedence
     /// over local decimation
     peer_requested_frequency: bool,
+    /// Ack-eliciting packets per smoothed RTT, which decides whether decimation is safe (see
+    /// [`PendingAcks::count_for_decimation`])
+    rate: PacketRate,
+}
+
+/// Counts ack-eliciting packets over windows of one smoothed RTT
+#[derive(Debug, Default)]
+struct PacketRate {
+    /// When the current window started, at the first packet counted in it
+    window_start: Option<Instant>,
+    /// Packets counted since `window_start`
+    window_count: u64,
+    /// Packets counted in the last complete window; 0 if the next packet arrived more than an RTT
+    /// after that window ended, since a sender that paused for a round trip may resume slowly
+    per_rtt: u64,
 }
 
 /// Acknowledge every `threshold + 1` ack-eliciting packets once `startup` of them have arrived
@@ -674,6 +689,7 @@ impl PendingAcks {
             decimation: None,
             ack_eliciting_received: 0,
             peer_requested_frequency: false,
+            rate: PacketRate::default(),
         }
     }
 
@@ -684,7 +700,8 @@ impl PendingAcks {
     }
 
     /// Acknowledge every `threshold + 1` ack-eliciting packets instead of every other one, once
-    /// `startup` ack-eliciting packets have been received
+    /// `startup` ack-eliciting packets have been received, while packets arrive fast enough (see
+    /// [`PendingAcks::decimating`])
     ///
     /// The first packets are still acknowledged every other packet, so that a sender in slow start
     /// keeps its ACK clock. Out-of-order packets and ECN-CE marks still trigger an immediate ACK.
@@ -692,15 +709,49 @@ impl PendingAcks {
         self.decimation = Some(Decimation { threshold, startup });
     }
 
+    /// Count an ack-eliciting packet towards the packets-per-RTT estimate that gates decimation
+    ///
+    /// Only does anything while decimation is configured.
+    pub(super) fn count_for_decimation(&mut self, now: Instant, rtt: Duration) {
+        if self.decimation.is_none() {
+            return;
+        }
+        let rate = &mut self.rate;
+        let Some(start) = rate.window_start else {
+            rate.window_start = Some(now);
+            rate.window_count = 1;
+            return;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < rtt {
+            rate.window_count += 1;
+            return;
+        }
+        rate.per_rtt = match elapsed < rtt.saturating_mul(2) {
+            true => rate.window_count,
+            false => 0,
+        };
+        rate.window_start = Some(now);
+        rate.window_count = 1;
+    }
+
     /// Whether local decimation currently decides when to acknowledge
     ///
-    /// While it does, the delayed-ACK timer should be shorter than `max_ack_delay` (see
+    /// Only while at least `2 * (threshold + 1)` ack-eliciting packets arrive per smoothed RTT:
+    /// then an ACK triggered by the packet count goes out within half an RTT of the first packet
+    /// it covers. A sender whose congestion window is about twice the bandwidth-delay product and
+    /// that does not make up for delayed ACKs (a fixed-rate controller) would otherwise stall
+    /// waiting for them, notably when the RTT is shorter than the timer granularity and the
+    /// delayed-ACK timer cannot fire early enough. Slower flows gain little from fewer ACKs and are
+    /// acknowledged as usual.
+    ///
+    /// While decimating, the delayed-ACK timer should be shorter than `max_ack_delay` (see
     /// `Connection::decimated_ack_delay`): fewer ACKs must not also mean later ACKs.
     pub(super) fn decimating(&self) -> bool {
         !self.peer_requested_frequency
-            && self
-                .decimation
-                .is_some_and(|d| self.ack_eliciting_received >= d.startup)
+            && self.decimation.is_some_and(|d| {
+                self.ack_eliciting_received >= d.startup && self.rate.per_rtt / 2 > d.threshold
+            })
     }
 
     /// While decimating, when to acknowledge if no further packets arrive

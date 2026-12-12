@@ -1163,7 +1163,10 @@ impl Connection {
     ///
     /// A quarter of the smoothed RTT, at least the timer granularity, and at most
     /// [`MAX_DECIMATED_ACK_DELAY`] and the `max_ack_delay` we advertised: acknowledging fewer
-    /// packets must not also delay the peer's loss detection much.
+    /// packets must not also delay the peer's loss detection much. On paths shorter than four
+    /// timer granularities this is more than a quarter of the RTT; decimation only runs while
+    /// packets arrive fast enough for the packet count to trigger ACKs first (see
+    /// `PendingAcks::decimating`), so the timer then only acknowledges the tail of a burst.
     fn decimated_ack_delay(&self) -> Duration {
         (self.path.rtt.get() / 4)
             .max(TIMER_GRANULARITY)
@@ -3128,7 +3131,11 @@ impl Connection {
 
         let decimated_delay = self.decimated_ack_delay();
         let max_ack_delay = self.ack_frequency.max_ack_delay;
+        let rtt = self.path.rtt.get();
         let space = &mut self.spaces[SpaceId::Data];
+        if ack_eliciting {
+            space.pending_acks.count_for_decimation(now, rtt);
+        }
         let arm = space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup);
