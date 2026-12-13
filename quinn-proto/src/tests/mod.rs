@@ -2827,9 +2827,11 @@ fn datagram_send_buffer_overflow() {
     // `payload_bytes` bookkeeping must survive sustained eviction
     const LEN: usize = (PAYLOAD_WINDOW / 3) + 1;
     for i in 0..10u8 {
-        pair.client_datagrams(client_ch)
-            .send(vec![i; LEN].into(), true)
+        let evicted = pair
+            .client_datagrams(client_ch)
+            .send_with_evictions(vec![i; LEN].into())
             .unwrap();
+        assert_eq!(evicted, usize::from(i >= 2));
     }
     pair.drive();
 
@@ -2845,6 +2847,15 @@ fn datagram_send_buffer_overflow() {
         );
     }
     assert_matches!(pair.server_datagrams(server_ch).recv(), None);
+
+    let mut tx = pair.client_datagrams(client_ch);
+    for _ in 0..2 {
+        assert_eq!(tx.send_with_evictions(Bytes::from_static(&[0; LEN])), Ok(0));
+    }
+    assert_eq!(
+        tx.send_with_evictions(Bytes::from_static(&[0; PAYLOAD_WINDOW])),
+        Ok(2)
+    );
 }
 
 #[test]

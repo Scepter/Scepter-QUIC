@@ -55,6 +55,13 @@ impl Datagrams<'_> {
         Ok(())
     }
 
+    /// 同 `send(data, true)`，返回给新报文腾位置时丢了几个旧报文。
+    pub fn send_with_evictions(&mut self, data: Bytes) -> Result<usize, SendDatagramError> {
+        let before = self.conn.datagrams.outgoing.queue.len();
+        self.send(data, true)?;
+        Ok(before + 1 - self.conn.datagrams.outgoing.queue.len())
+    }
+
     /// Discard queued datagrams that no longer fit the active path, waking blocked senders.
     pub(super) fn drop_oversized(&mut self) {
         let Some(max_datagram_size) = self.max_size() else {
