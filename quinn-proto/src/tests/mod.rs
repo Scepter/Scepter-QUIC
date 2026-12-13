@@ -1503,6 +1503,64 @@ fn data_blocked_not_sent_under_limit() {
 }
 
 #[test]
+fn send_ahead_tracks_flight_and_respects_window() {
+    let mut pair = Pair::default();
+    let mut config = client_config();
+    let mut transport = TransportConfig::default();
+    transport.send_window(4096);
+    config.transport_config(transport.into());
+    let (client, server) = pair.connect_with(config);
+    let id = pair.client_streams(client).open(Dir::Uni).unwrap();
+    pair.client_conn_mut(client).limit_send_ahead(1024);
+    assert_eq!(pair.client_send(client, id).write(&[1; 4096]), Ok(1024));
+    assert_matches!(
+        pair.client_send(client, id).write(b"x"),
+        Err(WriteError::Blocked)
+    );
+    pair.drive_client();
+    // 还没有 ACK，在途数据已经不占下一批的预留量。
+    let conn = pair.client_conn_mut(client);
+    let flight = conn.bytes_in_flight();
+    assert!(flight >= 1024);
+    conn.limit_send_ahead(1024);
+    let next = pair.client_send(client, id).write(&[2; 4096]).unwrap();
+    assert_eq!(next as u64, flight);
+    pair.client_conn_mut(client).limit_send_ahead(u64::MAX);
+    assert_eq!(
+        pair.client_send(client, id).write(&[3; 4096]),
+        Ok(4096 - 1024 - next)
+    );
+    pair.client_conn_mut(client).limit_send_ahead(1024);
+    assert_matches!(
+        pair.client_send(client, id).write(b"x"),
+        Err(WriteError::Blocked)
+    );
+    pair.drive();
+    assert_eq!(pair.server_streams(server).accept(Dir::Uni), Some(id));
+    pair.client_conn_mut(client).limit_send_ahead(1024);
+    assert_eq!(pair.client_send(client, id).write(&[4; 4096]), Ok(1024));
+    pair.client_send(client, id).finish().unwrap();
+    pair.drive();
+    let mut recv = pair.server_recv(server, id);
+    let mut chunks = recv.read(true).unwrap();
+    let mut data = Vec::new();
+    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+        data.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(
+        data,
+        [
+            &[1; 1024][..],
+            &vec![2; next],
+            &vec![3; 3072 - next],
+            &[4; 1024]
+        ]
+        .concat()
+    );
+}
+
+#[test]
 fn data_blocked_not_sent_for_local_send_window() {
     let _guard = subscribe();
     let mut pair = Pair::default();

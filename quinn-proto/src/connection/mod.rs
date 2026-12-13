@@ -1547,6 +1547,13 @@ impl Connection {
         self.streams.set_send_window(send_window);
     }
 
+    /// 把本轮流发送窗口设为在途字节加上预留量，最多为配置的发送窗口。
+    /// 在收完一批包、取可写事件前调用。缩小只挡住新写入，已接收的数据照常发。
+    pub fn limit_send_ahead(&mut self, ahead: u64) {
+        let limit = self.path.in_flight.bytes.saturating_add(ahead);
+        self.set_send_window(limit.min(self.config.send_window));
+    }
+
     /// See [`TransportConfig::receive_window()`]
     pub fn set_receive_window(&mut self, receive_window: VarInt) {
         if self.streams.set_receive_window(receive_window) {
